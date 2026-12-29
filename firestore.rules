@@ -1,0 +1,275 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Global Safety Net: Default deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Phase 3: Hardened Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'waledsamra@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.active == true;
+    }
+
+    // --- Phase 2 / Pillar 2: Validation Blueprints ---
+    function isValidUserPublic(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'organization', 'timezone', 'preferredLanguage', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'organization', 'jobTitle', 'timezone', 'preferredLanguage', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 120 &&
+        data.organization in ['telegraph', 'mawthoq'] &&
+        (!('jobTitle' in data) || (data.jobTitle is string && data.jobTitle.size() <= 120)) &&
+        data.timezone in ['Africa/Cairo', 'Asia/Dubai'] &&
+        data.preferredLanguage in ['ar', 'en'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivatePII(data) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'phone', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 40)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPreference(data) {
+      return data.keys().hasAll(['ownerId', 'language', 'timezone', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'language', 'timezone', 'updatedAt']) &&
+        isValidId(data.ownerId) &&
+        data.language in ['ar', 'en'] &&
+        data.timezone in ['Africa/Cairo', 'Asia/Dubai'] &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceMeta(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'name', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 160 &&
+        data.status in ['active', 'archived'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceMember(data) {
+      return data.keys().hasAll(['userId', 'organization', 'role', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'organization', 'role', 'active', 'createdAt', 'updatedAt']) &&
+        isValidId(data.userId) &&
+        data.organization in ['telegraph', 'mawthoq'] &&
+        data.role in ['gm_admin', 'project_manager', 'script_writer', 'materials_reviewer', 'video_editor', 'mawthoq_coordinator', 'mawthoq_approver'] &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['recipientUid', 'senderUid', 'eventType', 'title', 'read', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['recipientUid', 'senderUid', 'eventType', 'title', 'body', 'read', 'createdAt', 'updatedAt']) &&
+        isValidId(data.recipientUid) &&
+        isValidId(data.senderUid) &&
+        data.eventType is string && data.eventType.size() >= 1 && data.eventType.size() <= 64 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        (!('body' in data) || (data.body is string && data.body.size() <= 1000)) &&
+        data.read is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // --- Collection: admins (GM Admin registry, immutable from non-admin clients) ---
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // --- Collection: users (Non-PII directory profile) ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserPublic(incoming()) &&
+        incoming().uid == userId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (isOwner(userId) || isAdmin());
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserPublic(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'jobTitle', 'timezone', 'preferredLanguage', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // Pillar 6: Split PII Isolation subcollection
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if false;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          docId == 'info' &&
+          isValidUserPrivatePII(incoming()) &&
+          incoming().uid == userId &&
+          incoming().updatedAt == request.time &&
+          (isOwner(userId) || isAdmin());
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          docId == 'info' &&
+          isValidUserPrivatePII(incoming()) &&
+          incoming().uid == existing().uid &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'updatedAt']))
+          );
+        allow delete: if isValidId(userId) && isValidId(docId) && isAdmin();
+      }
+    }
+
+    // --- Collection: userPreferences ---
+    match /userPreferences/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserPreference(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        userId == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserPreference(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['language', 'timezone', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // --- Collection: workspaces ---
+    match /workspaces/{workspaceId} {
+      allow get: if isValidId(workspaceId) && (isAdmin() || isWorkspaceMember(workspaceId));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isAdmin() &&
+        isValidId(workspaceId) &&
+        isValidWorkspaceMeta(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(workspaceId) &&
+        isValidWorkspaceMeta(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (existing().status != 'archived' && existing().ownerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']))
+        );
+      allow delete: if isValidId(workspaceId) && isAdmin();
+
+      // Master Gate Subcollection: members (GM Admin managed)
+      match /members/{memberId} {
+        allow get: if isValidId(workspaceId) && isValidId(memberId) && (isAdmin() || isOwner(memberId));
+        allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
+        allow create: if isAdmin() &&
+          isValidId(workspaceId) &&
+          isValidId(memberId) &&
+          exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+          isValidWorkspaceMember(incoming()) &&
+          incoming().userId == memberId &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isAdmin() &&
+          isValidId(workspaceId) &&
+          isValidId(memberId) &&
+          isValidWorkspaceMember(incoming()) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['organization', 'role', 'active', 'updatedAt']);
+        allow delete: if isValidId(workspaceId) && isValidId(memberId) && isAdmin();
+      }
+
+      // Master Gate Subcollection: notifications (Recipient scoped)
+      match /notifications/{notificationId} {
+        allow get: if isValidId(workspaceId) && isValidId(notificationId) && (
+          isAdmin() ||
+          (isWorkspaceMember(workspaceId) && existing().recipientUid == request.auth.uid)
+        );
+        allow list: if isVerifiedUser() &&
+          (isAdmin() || (isWorkspaceMember(workspaceId) && resource.data.recipientUid == request.auth.uid));
+        allow create: if isVerifiedUser() &&
+          isValidId(workspaceId) &&
+          isValidId(notificationId) &&
+          isValidNotification(incoming()) &&
+          incoming().senderUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+          (isAdmin() || isWorkspaceMember(workspaceId));
+        allow update: if isVerifiedUser() &&
+          isValidId(workspaceId) &&
+          isValidId(notificationId) &&
+          isValidNotification(incoming()) &&
+          incoming().recipientUid == existing().recipientUid &&
+          incoming().senderUid == existing().senderUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (isWorkspaceMember(workspaceId) &&
+              existing().recipientUid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt']))
+          );
+        allow delete: if isValidId(workspaceId) && isValidId(notificationId) && isAdmin();
+      }
+    }
+
+    // Connection probe document (read-only ping for testConnection)
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list, write: if false;
+    }
+  }
+}

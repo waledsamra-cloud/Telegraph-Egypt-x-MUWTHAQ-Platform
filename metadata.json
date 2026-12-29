@@ -1,0 +1,8 @@
+{
+  "name": "Telegraph Egypt x MUWTHAQ Platform",
+  "description": "Shared production, script, review, delivery, publishing, KPI reporting, and private finance platform for Telegraph Egypt and MUWTHAQ UAE.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
